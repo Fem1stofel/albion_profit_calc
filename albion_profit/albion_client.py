@@ -145,12 +145,80 @@ def fetch_prices(
             session.close()
 
 
+def fetch_history_averages(
+    item_ids: Iterable[str],
+    locations: Iterable[str],
+    *,
+    time_scale: int = 24,
+    session: requests.Session | None = None,
+) -> dict[tuple[str, str], int]:
+    """
+    Latest non-zero avg_price from charts history.
+
+    Albion current prices are only what players uploaded recently. History still
+    has market activity for cities that currently show sell_min=0.
+    Returns {(item_id, city_name): avg_price}.
+    """
+    settings = get_settings()
+    ids = [i for i in item_ids if i]
+    cities = [c for c in locations if c]
+    if not ids or not cities:
+        return {}
+
+    own_session = session is None
+    session = session or requests.Session()
+    out: dict[tuple[str, str], int] = {}
+    # History URLs grow fast; keep chunks small.
+    chunk_size = 20
+    try:
+        for i in range(0, len(ids), chunk_size):
+            chunk = ids[i : i + chunk_size]
+            joined = ",".join(chunk)
+            url = f"{settings.albion_history_base}/{joined}"
+            try:
+                response = session.get(
+                    url,
+                    params={
+                        "locations": ",".join(cities),
+                        "time-scale": time_scale,
+                        "qualities": 1,
+                    },
+                    headers=API_HEADERS,
+                    timeout=25,
+                )
+            except requests.RequestException:
+                continue
+            if response.status_code != 200:
+                continue
+            payload = response.json()
+            if not isinstance(payload, list):
+                continue
+            for block in payload:
+                item_id = block.get("item_id")
+                city = block.get("location")
+                points = block.get("data") or []
+                if not item_id or not city or not points:
+                    continue
+                avg = 0
+                for point in reversed(points):
+                    price = int(point.get("avg_price") or 0)
+                    if price > 0:
+                        avg = price
+                        break
+                if avg > 0:
+                    out[(item_id, city)] = avg
+    finally:
+        if own_session:
+            session.close()
+    return out
+
+
 def extract_city_quotes(price_rows: list[dict]) -> list[dict]:
     """
     Normalize API rows into city quotes.
 
-    Instant buy  = sell_price_min (lowest sell order)
-    Instant sell = buy_price_max  (highest buy order)
+    sell_price_min → sell quote (купил сразу / ориентир выставления)
+    buy_price_max  → buy quote (хранится, в расчётах листинга не используется)
     """
     settings = get_settings()
     quotes = []

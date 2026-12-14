@@ -4,16 +4,17 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Albion Profit Calculator</title>
-    <link rel="stylesheet" href="assets/css/styles.css">
+    <link rel="stylesheet" href="assets/css/styles.css?v=craft6">
 </head>
 <body>
     <div class="container">
         <h1>Albion Profit Calculator</h1>
 
         <div class="tabs">
-            <button class="tab-btn active" onclick="switchTab('routes')">Маршруты</button>
-            <button class="tab-btn" onclick="switchTab('item')">Поиск предмета</button>
-            <button class="tab-btn" onclick="switchTab('scan')">Сканирование</button>
+            <button class="tab-btn active" data-tab="routes" onclick="switchTab('routes')">Маршруты</button>
+            <button class="tab-btn" data-tab="item" onclick="switchTab('item')">Поиск предмета</button>
+            <button class="tab-btn" data-tab="scan" onclick="switchTab('scan')">Сканирование</button>
+            <button class="tab-btn" data-tab="craft" onclick="switchTab('craft')">Крафт</button>
         </div>
 
         <!-- Вкладка 1: Маршруты между городами -->
@@ -41,6 +42,55 @@
                 <input type="text" id="itemSearch" list="itemCatalogList" placeholder="Например: Сумка адепта или T4_BAG">
                 <datalist id="itemCatalogList"></datalist>
                 <button class="search-btn" onclick="analyzeItem()">Проанализировать</button>
+            </div>
+        </div>
+
+        <!-- Вкладка: переработка ткани -->
+        <div id="craft-tab" class="tab-content">
+            <div class="craft-layout">
+                <aside class="craft-sidebar">
+                    <h2>Переработка</h2>
+                    <p class="craft-note" id="craftNote">
+                        Станок и материал тиром ниже — только в бонус-городе.
+                        Возврат 36.7% / 53.9% с фокусом.
+                    </p>
+
+                    <label>Ресурс</label>
+                    <select id="refineTree" onchange="onRefineTreeChange()">
+                        <option value="cloth">Ткань (хлопок)</option>
+                        <option value="planks">Доски (дерево)</option>
+                        <option value="metalbar">Слитки (руда)</option>
+                        <option value="leather">Кожа (шкура)</option>
+                        <option value="stone">Блоки (камень)</option>
+                    </select>
+
+                    <label>Покупать сырьё в</label>
+                    <select id="fiberCity"><option value="">Загрузка...</option></select>
+
+                    <label>Продавать в</label>
+                    <select id="sellCity"><option value="">Загрузка...</option></select>
+
+                    <label class="craft-toggle">
+                        <input type="checkbox" id="useFocus" onchange="if (lastClothData) renderClothMatrix(lastClothData)">
+                        <span>Использовать фокус</span>
+                    </label>
+
+                    <label>Налог станции за 100 питания</label>
+                    <input id="stationFee" type="number" min="0" max="10000" step="1" value="0" title="Серебро за 100 питания">
+
+                    <label>Кол-во купленного сырья</label>
+                    <input id="rawQty" type="number" min="0" step="1" value="" placeholder="напр. 2546"
+                           title="Сколько сырья купил — покажет сколько нужно материала тиром ниже (округление вверх)"
+                           oninput="if (lastClothData) renderClothMatrix(lastClothData)">
+
+                    <button class="search-btn" onclick="searchCloth()">Посчитать</button>
+                </aside>
+
+                <section class="craft-panel">
+                    <div id="craftResults" class="craft-results">
+                        <p class="empty">Выбери города и нажми «Посчитать»</p>
+                    </div>
+                </section>
             </div>
         </div>
 
@@ -78,19 +128,21 @@
             </div>
         </div>
 
-        <div class="stats">
-            <div class="stat-card">
-                <div class="stat-value" id="totalOrders">-</div>
-                <div class="stat-label">Ордеров в базе</div>
+        <div id="sharedResults">
+            <div class="stats">
+                <div class="stat-card">
+                    <div class="stat-value" id="totalOrders">-</div>
+                    <div class="stat-label">Ордеров в базе</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-value" id="totalRoutes">-</div>
+                    <div class="stat-label">Найдено маршрутов</div>
+                </div>
             </div>
-            <div class="stat-card">
-                <div class="stat-value" id="totalRoutes">-</div>
-                <div class="stat-label">Найдено маршрутов</div>
-            </div>
-        </div>
 
-        <div id="results" class="results">
-            <p class="empty">Выберите вкладку и начните поиск</p>
+            <div id="results" class="results">
+                <p class="empty">Выберите вкладку и начните поиск</p>
+            </div>
         </div>
 
         <footer>
@@ -98,6 +150,6 @@
         </footer>
     </div>
 
-    <script src="assets/js/app.js"></script>
+    <script src="assets/js/app.js?v=craft6"></script>
 </body>
 </html>

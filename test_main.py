@@ -21,6 +21,23 @@ from main import (
     load_items_catalog,
 )
 from albion_profit.albion_client import chunk_item_ids
+from albion_profit.materials import (
+    is_resource_or_material,
+    list_resource_material_ids,
+    prioritize_materials,
+)
+from albion_profit.refine import (
+    ceil_lower_needed,
+    get_tree,
+    lower_cloth_id,
+    lower_refined_id,
+    output_count,
+    recipes_for,
+    refine_profit,
+    return_rate_percent,
+    station_fee,
+)
+from albion_profit.scan import _persist_chunk
 from fastapi.testclient import TestClient
 
 
@@ -187,12 +204,207 @@ class TestApiEndpoints(unittest.TestCase):
         self.assertIn("running", data)
         self.assertIn("processed", data)
 
+    def test_refine_cloth_endpoint(self):
+        response = self.client.get("/api/refine/cloth", params={
+            "fiber_city": 4,
+            "sell_city": 7,
+            "station_fee": 500,
+        })
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["rrr_no_focus"], 36.7)
+        self.assertEqual(data["rrr_focus"], 53.9)
+        self.assertEqual(data["refine_city"], "Lymhurst")
+        self.assertEqual(data["tree"], "cloth")
+        self.assertEqual(len(data["rows"]), 27)
+        self.assertEqual(data["rows"][0]["item_id"], "T2_CLOTH")
+        enchanted = next(row for row in data["rows"] if row["label"] == "T4.1")
+        self.assertEqual(enchanted["lower_item_id"], "T3_CLOTH")
+        self.assertEqual(enchanted["raw_item_id"], "T4_FIBER_LEVEL1@1")
+
+    def test_refine_stone_endpoint(self):
+        response = self.client.get("/api/refine/stone", params={
+            "raw_city": 7,
+            "sell_city": 6,
+            "station_fee": 200,
+        })
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["tree"], "stone")
+        self.assertEqual(data["refine_city"], "Bridgewatch")
+        self.assertTrue(data["is_stone"])
+        self.assertEqual(data["max_enchant"], 3)
+        self.assertEqual(len(data["rows"]), 22)
+        row = next(r for r in data["rows"] if r["label"] == "T5.2")
+        self.assertEqual(row["output_count"], 4)
+        self.assertEqual(row["lower_count"], 4)
+        self.assertEqual(row["item_id"], "T5_STONEBLOCK")
+        self.assertEqual(row["raw_item_id"], "T5_ROCK_LEVEL2@2")
+        self.assertEqual(row["lower_item_id"], "T4_STONEBLOCK")
+
+    def test_refine_trees_endpoint(self):
+        response = self.client.get("/api/refine/trees")
+        self.assertEqual(response.status_code, 200)
+        keys = [t["key"] for t in response.json()["trees"]]
+        self.assertEqual(keys, ["cloth", "planks", "metalbar", "leather", "stone"])
+
     def test_items_catalog_endpoint(self):
         response = self.client.get("/api/items-catalog", params={"q": "bag", "limit": 10})
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertIn("items", data)
         self.assertLessEqual(len(data["items"]), 10)
+
+
+class TestMaterialsScan(unittest.TestCase):
+    def test_resource_ids_cover_raw_and_refined(self):
+        ids = list_resource_material_ids()
+        self.assertGreaterEqual(len(ids), 200)
+        self.assertTrue(any(i.startswith("T4_FIBER") for i in ids))
+        self.assertTrue(any(i.startswith("T4_CLOTH") for i in ids))
+        self.assertTrue(any(i.startswith("T5_ORE") for i in ids))
+        self.assertTrue(any(i.startswith("T5_METALBAR") for i in ids))
+        self.assertFalse(any("ARMOR" in i for i in ids))
+        self.assertTrue(is_resource_or_material("T8_CLOTH_LEVEL4@4"))
+        self.assertFalse(is_resource_or_material("T4_BAG"))
+
+    def test_materials_come_first_in_scan_order(self):
+        ordered = prioritize_materials(["T4_BAG", "T2_FIBER", "T8_SWORD"])
+        self.assertEqual(ordered[0], "T1_HIDE")
+        self.assertLess(ordered.index("T2_FIBER"), ordered.index("T4_BAG"))
+        self.assertGreater(ordered.index("T4_BAG"), ordered.index("T8_CLOTH"))
+        self.assertEqual(ordered[-2:], ["T4_BAG", "T8_SWORD"])
+
+    def test_persist_single_city_material_without_route_profit(self):
+        """One city + no arb opportunity must still land in market_orders."""
+        from albion_profit.db import get_connection, put_connection
+
+        item_id = "T9_TEST_FIBER_SCAN"
+        grouped = {
+            item_id: [
+                {
+                    "city": "Lymhurst",
+                    "sell_price_min": 123,
+                    "buy_price_max": 100,
+                    "sell_volume": 5,
+                    "buy_volume": 2,
+                }
+            ]
+        }
+        multi = _persist_chunk([item_id], grouped)
+        self.assertEqual(multi, 0)
+
+        conn = get_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT order_type, price FROM albion.market_orders
+                WHERE item_id = %s ORDER BY order_type
+                """,
+                (item_id,),
+            )
+            rows = cur.fetchall()
+            self.assertEqual(rows, [("buy", 100), ("sell", 123)])
+            cur.execute("DELETE FROM albion.market_orders WHERE item_id = %s", (item_id,))
+            cur.execute("DELETE FROM albion.items WHERE item_id = %s", (item_id,))
+            conn.commit()
+            cur.close()
+        finally:
+            put_connection(conn)
+
+
+class TestClothRefine(unittest.TestCase):
+    def test_return_rates(self):
+        self.assertEqual(return_rate_percent(False), 36.7)
+        self.assertEqual(return_rate_percent(True), 53.9)
+
+    def test_station_fee(self):
+        self.assertEqual(station_fee(2, 0, 500), 0)
+        self.assertEqual(station_fee(4, 0, 500), 9)
+        self.assertEqual(station_fee(4, 1, 500), 18)
+        self.assertEqual(station_fee(4, 0, 0), 0)
+
+    def test_lower_cloth_rules(self):
+        self.assertIsNone(lower_cloth_id(2, 0))
+        self.assertEqual(lower_cloth_id(4, 2), "T3_CLOTH")
+        self.assertEqual(lower_cloth_id(5, 2), "T4_CLOTH_LEVEL2@2")
+
+    def test_profit_on_fixed_prices(self):
+        result = refine_profit(
+            fiber_price=100,
+            fiber_count=2,
+            lower_price=50,
+            needs_lower=True,
+            sell_price=400,
+            tier=4,
+            enchant=0,
+            usage_fee=500,
+            use_focus=False,
+        )
+        self.assertIsNotNone(result)
+        self.assertEqual(result["station_fee"], 9)
+        self.assertGreater(result["profit"], 0)
+        self.assertGreater(result["roi"], 0)
+
+    def test_missing_price(self):
+        self.assertIsNone(refine_profit(
+            fiber_price=None,
+            fiber_count=1,
+            lower_price=None,
+            needs_lower=False,
+            sell_price=100,
+            tier=2,
+            enchant=0,
+            usage_fee=0,
+            use_focus=False,
+        ))
+
+    def test_all_trees_recipe_counts(self):
+        self.assertEqual(len(recipes_for("cloth")), 27)
+        self.assertEqual(len(recipes_for("planks")), 27)
+        self.assertEqual(len(recipes_for("metalbar")), 27)
+        self.assertEqual(len(recipes_for("leather")), 27)
+        self.assertEqual(len(recipes_for("stone")), 22)
+
+    def test_stone_output_and_lower(self):
+        stone = get_tree("stone")
+        self.assertEqual(output_count(stone, 0), 1)
+        self.assertEqual(output_count(stone, 1), 2)
+        self.assertEqual(output_count(stone, 2), 4)
+        self.assertEqual(output_count(stone, 3), 8)
+        self.assertEqual(lower_refined_id(stone, 5, 2), "T4_STONEBLOCK")
+        self.assertEqual(lower_refined_id(get_tree("planks"), 5, 2), "T4_PLANKS_LEVEL2@2")
+
+    def test_stone_profit_multi_output(self):
+        # 3 rock @100 + 4 lower blocks @50 → materials before RRR = 500
+        # no focus RRR 36.7% → material_cost ≈ 316.5
+        # sell 200 × 4 blocks, tax 6.5% → revenue ≈ 748
+        result = refine_profit(
+            raw_price=100,
+            raw_count=3,
+            lower_price=50,
+            lower_count=4,
+            sell_price=200,
+            output_count=4,
+            tier=5,
+            enchant=2,
+            usage_fee=0,
+            use_focus=False,
+        )
+        self.assertIsNotNone(result)
+        self.assertEqual(result["output_count"], 4)
+        self.assertEqual(result["revenue"], 748)
+        self.assertGreater(result["profit"], 0)
+
+    def test_ceil_lower_needed(self):
+        # T7 stone .0: 5 raw + 1 block → ceil(2546/5) = 510
+        self.assertEqual(ceil_lower_needed(2546, 5, 1), 510)
+        # T7 stone .2: 5 raw + 4 blocks → ceil(2546*4/5) = 2037
+        self.assertEqual(ceil_lower_needed(2546, 5, 4), 2037)
+        self.assertIsNone(ceil_lower_needed(2546, 5, 0))
+        self.assertIsNone(ceil_lower_needed(0, 5, 1))
+        self.assertEqual(ceil_lower_needed(1, 5, 1), 1)
 
 
 class TestDatabaseInit(unittest.TestCase):

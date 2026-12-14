@@ -16,6 +16,7 @@ from albion_profit.albion_client import AlbionApiError, chunk_item_ids, fetch_pr
 from albion_profit.catalog import get_item_meta, load_items_catalog
 from albion_profit.config import get_settings
 from albion_profit.db import get_connection, put_connection
+from albion_profit.materials import list_resource_material_ids, prioritize_materials
 
 _lock = threading.Lock()
 _stop_event = threading.Event()
@@ -342,6 +343,13 @@ def _item_row(item_id: str) -> tuple:
 
 
 def _persist_chunk(item_ids: list[str], grouped: dict[str, list[dict]]) -> int:
+    """
+    Write every non-zero buy/sell quote from the API into market_orders.
+
+    No transport-profit filter: a resource with a price in only one city
+    (or with lossy routes) is still stored for craft / refine.
+    Returns how many items got sell quotes in 2+ cities (progress metric only).
+    """
     settings = get_settings()
     item_rows = []
     order_rows = []
@@ -349,7 +357,7 @@ def _persist_chunk(item_ids: list[str], grouped: dict[str, list[dict]]) -> int:
 
     for item_id in item_ids:
         item_rows.append(_item_row(item_id))
-        cities_saved = 0
+        cities_with_sell = 0
         for row in grouped.get(item_id, []):
             city = row.get("city")
             if city not in settings.city_map:
@@ -362,12 +370,13 @@ def _persist_chunk(item_ids: list[str], grouped: dict[str, list[dict]]) -> int:
             sell_vol = int(row.get("sell_volume", 0) or 0)
             buy_vol = int(row.get("buy_volume", 0) or 0)
 
+            # Persist any live quote — profit between cities is irrelevant here.
             if sell_min > 0:
                 order_rows.append((item_id, location_id, "sell", sell_min, sell_vol))
-                cities_saved += 1
+                cities_with_sell += 1
             if buy_max > 0:
                 order_rows.append((item_id, location_id, "buy", buy_max, buy_vol))
-        if cities_saved >= 2:
+        if cities_with_sell >= 2:
             multi_city += 1
 
     conn = get_connection()
@@ -414,6 +423,46 @@ def _persist_chunk(item_ids: list[str], grouped: dict[str, list[dict]]) -> int:
     return multi_city
 
 
+def _fetch_and_persist_ids(item_ids: list[str], stop_event: threading.Event | None = None) -> int:
+    """Fetch prices for ids in scan-sized chunks and persist all quotes."""
+    if not item_ids:
+        return 0
+    settings = get_settings()
+    stop = stop_event or _stop_event
+    chunks = chunk_item_ids(
+        item_ids,
+        max_ids=settings.scan_chunk_size,
+        max_url_len=settings.scan_max_url_len,
+        base_url=settings.albion_api_base,
+        locations=settings.albion_locations,
+    )
+    multi_city = 0
+    for chunk in chunks:
+        if stop.is_set():
+            break
+        grouped = fetch_prices(chunk, None, 5, stop)
+        multi_city += _persist_chunk(chunk, grouped)
+        delayed = 0.0
+        while delayed < settings.scan_request_delay and not stop.is_set():
+            step = min(0.1, settings.scan_request_delay - delayed)
+            time.sleep(step)
+            delayed += step
+    return multi_city
+
+
+def _refresh_all_materials() -> int:
+    """
+    Dedicated pass: every raw resource + refined material, regardless of
+    transport profit. Ensures craft prices are present even if the main
+    catalog scan was stopped early or a chunk failed.
+    """
+    materials = list_resource_material_ids()
+    if not materials:
+        return 0
+    _set_progress(current_item=f"materials:{materials[0]}")
+    return _fetch_and_persist_ids(materials)
+
+
 def _scan_worker(item_ids: list[str], start_index: int = 0) -> None:
     global _job_id, _executor
     settings = get_settings()
@@ -446,6 +495,19 @@ def _scan_worker(item_ids: list[str], start_index: int = 0) -> None:
         current_item=chunks[0][0] if chunks else "",
     )
     _sync_job_to_db(force=True)
+
+    # Fresh start: pull all resources/materials first so craft never depends on
+    # finishing the full 12k catalog or on transport-route profit.
+    if start_index == 0 and not _stop_event.is_set():
+        try:
+            found = _refresh_all_materials()
+            _inc_progress(found_routes=found)
+            _sync_job_to_db()
+        except AlbionApiError as e:
+            if "остановл" not in e.message.lower() and "stopped" not in e.message.lower():
+                _set_progress(last_error=f"Материалы (старт): {e.message}")
+        except Exception as e:
+            _set_progress(last_error=f"Материалы (старт): {e}")
 
     _executor = ThreadPoolExecutor(max_workers=settings.scan_workers)
     try:
@@ -506,6 +568,14 @@ def _scan_worker(item_ids: list[str], start_index: int = 0) -> None:
     finally:
         _shutdown_executor()
         stopped = _stop_event.is_set()
+        # End pass: refresh materials again so late price updates land in DB
+        # even when those items never had a profitable city→city route.
+        if not stopped:
+            try:
+                found = _refresh_all_materials()
+                _inc_progress(found_routes=found)
+            except Exception as e:
+                _set_progress(last_error=f"Материалы (финиш): {e}")
         _set_progress(
             running=False,
             status="stopped" if stopped and processed < total else "completed",
@@ -543,14 +613,16 @@ def start_scan(use_full_catalog: bool = True, fresh: bool = False) -> dict:
     )
 
     if can_resume:
-        item_ids = list(_scan_items) if _scan_items else list(load_items_catalog().keys())
+        item_ids = list(_scan_items) if _scan_items else prioritize_materials(
+            list(load_items_catalog().keys())
+        )
         _scan_items = list(item_ids)
         start_index = min(processed_now, len(item_ids))
         cleared = 0
         mode = "resume"
     else:
         if use_full_catalog:
-            item_ids = list(load_items_catalog().keys())
+            item_ids = prioritize_materials(list(load_items_catalog().keys()))
         else:
             item_ids = []
             try:
@@ -566,6 +638,7 @@ def start_scan(use_full_catalog: bool = True, fresh: bool = False) -> dict:
                 pass
             if not item_ids:
                 item_ids = list(load_items_catalog().keys())
+            item_ids = prioritize_materials(item_ids)
 
         if not item_ids:
             return {"status": "error", "detail": "Список предметов пуст", "progress": get_progress()}

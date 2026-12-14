@@ -32,6 +32,10 @@ class Settings:
         "ALBION_API_BASE",
         "https://www.albion-online-data.com/api/v2/stats/prices",
     )
+    albion_history_base: str = os.getenv(
+        "ALBION_HISTORY_BASE",
+        "https://www.albion-online-data.com/api/v2/stats/history",
+    )
     albion_items_data_url: str = os.getenv(
         "ALBION_ITEMS_DATA_URL",
         "https://raw.githubusercontent.com/ao-data/ao-bin-dumps/master/formatted/items.json",

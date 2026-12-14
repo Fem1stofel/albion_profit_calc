@@ -6,6 +6,7 @@ let scanInterval = null;
 let catalogItems = [];
 let searchDebounce = null;
 let lastRoutes = [];
+let lastClothData = null;
 let routeSortBy = "profit"; // profit | percent
 
 function renderItemInfo(item) {
@@ -35,19 +36,16 @@ function formatEta(seconds) {
 }
 
 function switchTab(tab) {
-    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".tab-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.tab === tab);
+    });
     document.querySelectorAll(".tab-content").forEach((c) => c.classList.remove("active"));
+    const panel = document.getElementById(`${tab}-tab`);
+    if (panel) panel.classList.add("active");
 
-    if (tab === "routes") {
-        document.querySelector(".tab-btn:nth-child(1)").classList.add("active");
-        document.getElementById("routes-tab").classList.add("active");
-    } else if (tab === "item") {
-        document.querySelector(".tab-btn:nth-child(2)").classList.add("active");
-        document.getElementById("item-tab").classList.add("active");
-    } else {
-        document.querySelector(".tab-btn:nth-child(3)").classList.add("active");
-        document.getElementById("scan-tab").classList.add("active");
-    }
+    document.body.classList.toggle("tab-craft", tab === "craft");
+    const shared = document.getElementById("sharedResults");
+    if (shared) shared.style.display = tab === "craft" ? "none" : "";
 }
 
 async function loadLocations() {
@@ -62,11 +60,22 @@ async function loadLocations() {
         fromSelect.innerHTML = '<option value="">Город покупки</option>';
         toSelect.innerHTML = '<option value="">Город продажи</option>';
 
+        const fiberSelect = document.getElementById("fiberCity");
+        const sellClothSelect = document.getElementById("sellCity");
+        if (fiberSelect) fiberSelect.innerHTML = '<option value="">Город покупки хлопка</option>';
+        if (sellClothSelect) sellClothSelect.innerHTML = '<option value="">Город продажи ткани</option>';
+
         data.locations.forEach((loc) => {
             const text = `${loc.name} (${loc.tax_rate}%)`;
             fromSelect.add(new Option(text, loc.id));
             toSelect.add(new Option(text, loc.id));
+            if (fiberSelect && loc.name !== "Black Market") {
+                fiberSelect.add(new Option(loc.name, loc.id));
+                sellClothSelect.add(new Option(loc.name, loc.id));
+            }
         });
+        if (fiberSelect) fiberSelect.value = "4";
+        if (sellClothSelect) sellClothSelect.value = "7";
     } catch (e) {
         console.error("Ошибка загрузки городов:", e);
     }
@@ -207,6 +216,217 @@ async function searchRoutes() {
     }
 }
 
+function formatApiDetail(detail) {
+    if (detail == null || detail === "") return "Ошибка";
+    if (typeof detail === "string") return detail;
+    if (Array.isArray(detail)) {
+        return detail
+            .map((d) => (typeof d === "string" ? d : d.msg || JSON.stringify(d)))
+            .join("; ");
+    }
+    if (typeof detail === "object") {
+        return detail.msg || detail.message || JSON.stringify(detail);
+    }
+    return String(detail);
+}
+
+function moneyOrDash(value) {
+    if (value == null || value === "") return "—";
+    return Number(value).toLocaleString();
+}
+
+function signedMoney(value) {
+    if (value == null) return "—";
+    const n = Number(value);
+    const text = (n > 0 ? "+" : "") + n.toLocaleString();
+    return `<span class="${n >= 0 ? "profit" : "loss"}">${text}</span>`;
+}
+
+/** Always round up so raw batch never runs short on lower materials. */
+function ceilLowerNeeded(rawQty, rawPerCraft, lowerPerCraft) {
+    const qty = Number(rawQty);
+    const rawN = Number(rawPerCraft);
+    const lowN = Number(lowerPerCraft);
+    if (!(qty > 0) || !(rawN > 0) || !(lowN > 0)) return null;
+    return Math.ceil((qty * lowN) / rawN);
+}
+
+function readRawQty() {
+    const el = document.getElementById("rawQty");
+    if (!el) return 0;
+    const n = Number(el.value);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+const REFINE_TREE_NOTES = {
+    cloth: "Станок и ткань тиром ниже — только Lymhurst. Возврат 36.7% / 53.9% с фокусом.",
+    planks: "Станок и доски тиром ниже — только Fort Sterling. Возврат 36.7% / 53.9% с фокусом.",
+    metalbar: "Станок и слитки тиром ниже — только Thetford. Возврат 36.7% / 53.9% с фокусом.",
+    leather: "Станок и кожа тиром ниже — только Martlock. Возврат 36.7% / 53.9% с фокусом.",
+    stone: "Станок и блоки тиром ниже — только Bridgewatch. Зачар камня даёт 1/2/4/8 обычных блоков (без .4). Возврат 36.7% / 53.9%.",
+};
+
+function onRefineTreeChange() {
+    const tree = document.getElementById("refineTree").value;
+    const note = document.getElementById("craftNote");
+    if (note) note.textContent = REFINE_TREE_NOTES[tree] || REFINE_TREE_NOTES.cloth;
+    lastClothData = null;
+    const resultsDiv = document.getElementById("craftResults");
+    if (resultsDiv) {
+        resultsDiv.innerHTML = '<p class="empty">Выбери города и нажми «Посчитать»</p>';
+    }
+}
+
+async function searchCloth() {
+    const tree = document.getElementById("refineTree").value || "cloth";
+    const fiber = document.getElementById("fiberCity").value;
+    const sell = document.getElementById("sellCity").value;
+    const fee = document.getElementById("stationFee").value || "0";
+    const resultsDiv = document.getElementById("craftResults");
+
+    if (!fiber || !sell) {
+        resultsDiv.innerHTML = '<div class="error">Выбери города покупки сырья и продажи</div>';
+        return;
+    }
+
+    resultsDiv.innerHTML = '<div class="loading">Считаю переработку...</div>';
+
+    try {
+        const params = new URLSearchParams({
+            raw_city: fiber,
+            fiber_city: fiber,
+            sell_city: sell,
+            station_fee: fee,
+        });
+        const res = await fetch(`${API_URL}/refine/${encodeURIComponent(tree)}?${params}`);
+        const data = await res.json();
+        if (!res.ok) {
+            lastClothData = null;
+            resultsDiv.innerHTML = `<div class="error">${formatApiDetail(data.detail)}</div>`;
+            return;
+        }
+        lastClothData = data;
+        renderClothMatrix(data);
+    } catch (e) {
+        lastClothData = null;
+        resultsDiv.innerHTML = `<div class="error">Ошибка: ${e && e.message ? e.message : String(e)}</div>`;
+    }
+}
+
+function renderClothMatrix(data) {
+    const resultsDiv = document.getElementById("craftResults");
+    const rows = data.rows || [];
+    if (!rows.length) {
+        resultsDiv.innerHTML = '<div class="empty">Нет рецептов</div>';
+        return;
+    }
+
+    const useFocus = !!document.getElementById("useFocus").checked;
+    const rrr = useFocus ? data.rrr_focus : data.rrr_no_focus;
+    const byKey = {};
+    rows.forEach((row) => {
+        byKey[`${row.tier}.${row.enchant}`] = row;
+    });
+
+    const tiers = [2, 3, 4, 5, 6, 7, 8];
+    const maxEnch = data.max_enchant != null ? data.max_enchant : 4;
+    const enchants = [];
+    for (let e = 0; e <= maxEnch; e += 1) enchants.push(e);
+    const label = data.label_ru || "Переработка";
+    const refineCity = data.refine_city || "—";
+    const isStone = !!data.is_stone;
+    const rawQty = readRawQty();
+
+    let html = `<div class="craft-matrix-head">
+        <div>
+            <strong>${label}</strong> · ${data.raw_city || data.fiber_city} → ${refineCity} → ${data.sell_city}
+        </div>
+        <div class="craft-matrix-sub">
+            Профит за один крафт${isStone ? " (камень: выход 1/2/4/8 блоков)" : ""}.
+            Продажа по листингу (sell), не мгновенка.
+            Возврат ${rrr}%${useFocus ? " (фокус)" : ""}.
+            Налог ${data.tax_rate}%. Станок ${data.station_fee}/100 питания.
+            ${rawQty > 0 ? `Сырьё ${rawQty.toLocaleString()} → в клетках «↓» сколько нужно тиром ниже (ceil).` : ""}
+            ${data.history_filled ? `Если живого ордера нет — подставлен средний из history (${data.history_filled}).` : ""}
+        </div>
+    </div>`;
+
+    html += `<div class="craft-matrix-wrap"><table class="craft-matrix"><thead><tr>
+        <th></th>
+        ${tiers.map((t) => `<th>T${t}</th>`).join("")}
+    </tr></thead><tbody>`;
+
+    enchants.forEach((enchant) => {
+        html += `<tr><th class="craft-ench">.${enchant}</th>`;
+        tiers.forEach((tier) => {
+            const row = byKey[`${tier}.${enchant}`];
+            if (!row) {
+                html += `<td class="craft-cell empty-cell">—</td>`;
+                return;
+            }
+            const calc = useFocus ? row.focus : row.no_focus;
+            const rawPrice = row.raw_price != null ? row.raw_price : row.fiber_price;
+            const rawCount = row.raw_count != null ? row.raw_count : row.fiber_count;
+            const rawSource = row.raw_source || row.fiber_source;
+            const lowerNeed = ceilLowerNeeded(rawQty, rawCount, row.lower_count || 0);
+            const lowerNeedHtml = lowerNeed != null
+                ? `<div class="craft-lower">↓ ${lowerNeed.toLocaleString()}</div>`
+                : "";
+            if (!calc) {
+                const miss = [];
+                if (!rawPrice) miss.push("сырьё");
+                if (row.lower_item_id && !row.lower_price) miss.push("ниже");
+                if (!row.sell_price) miss.push("продажа");
+                const tip = [
+                    `Сырьё: ${moneyOrDash(rawPrice)} × ${rawCount}`,
+                    row.lower_item_id
+                        ? `Ниже ×${row.lower_count || 1}: ${moneyOrDash(row.lower_price)}`
+                        : null,
+                    lowerNeed != null ? `На ${rawQty.toLocaleString()} сырья нужно ниже: ${lowerNeed.toLocaleString()} (ceil)` : null,
+                    `Продажа: ${moneyOrDash(row.sell_price)}${row.output_count > 1 ? ` ×${row.output_count}` : ""}`,
+                    miss.length ? `Нет sell: ${miss.join(", ")}` : null,
+                ].filter(Boolean).join("\n");
+                html += `<td class="craft-cell empty-cell" title="${tip.replace(/"/g, "&quot;")}">
+                    нет цены
+                    ${miss.length ? `<span class="craft-miss">${miss.join(", ")}</span>` : ""}
+                    ${lowerNeedHtml}
+                </td>`;
+                return;
+            }
+            const profitClass = calc.profit >= 0 ? "is-profit" : "is-loss";
+            const histBits = [
+                rawSource === "history" ? "сырьё≈history" : null,
+                row.lower_source === "history" ? "ниже≈history" : null,
+                row.sell_mode === "history" ? "продажа≈history" : null,
+            ].filter(Boolean);
+            const tip = [
+                `${row.name_ru || row.label}`,
+                `Сырьё: ${moneyOrDash(rawPrice)} × ${rawCount}${rawSource === "history" ? " (history)" : ""}`,
+                row.lower_item_id
+                    ? `Ниже (${refineCity}) ×${row.lower_count || 1}: ${moneyOrDash(row.lower_price)}${row.lower_source === "history" ? " (history)" : ""}`
+                    : null,
+                lowerNeed != null ? `На ${rawQty.toLocaleString()} сырья нужно ниже: ${lowerNeed.toLocaleString()} (ceil)` : null,
+                `Продажа: ${moneyOrDash(row.sell_price)} ×${row.output_count || 1} (${row.sell_mode || "—"})`,
+                `Материалы: ${moneyOrDash(calc.material_cost)}`,
+                `Станок: ${moneyOrDash(calc.station_fee)}`,
+            ].filter(Boolean).join("\n");
+            const sign = calc.profit > 0 ? "+" : "";
+            const outHint = row.output_count > 1 ? `<div class="craft-out">×${row.output_count}</div>` : "";
+            html += `<td class="craft-cell ${profitClass}${histBits.length ? " is-history" : ""}" title="${tip.replace(/"/g, "&quot;")}">
+                <div class="craft-profit">${sign}${Number(calc.profit).toLocaleString()}</div>
+                <div class="craft-roi">${sign}${calc.roi}%</div>
+                ${outHint}
+                ${lowerNeedHtml}
+                ${histBits.length ? `<div class="craft-hist">≈</div>` : ""}
+            </td>`;
+        });
+        html += "</tr>";
+    });
+
+    html += "</tbody></table></div>";
+    resultsDiv.innerHTML = html;
+}
+
 async function analyzeItem() {
     const searchValue = document.getElementById("itemSearch").value.trim();
     const resultsDiv = document.getElementById("results");
@@ -326,7 +546,7 @@ function renderScanProgress(p) {
         Обработано: ${p.processed}/${p.total} (${percent}%)<br>
         Текущий: ${p.current_item || "—"}<br>
         Оставшееся время: ${formatEta(p.eta_seconds)} · статус: ${p.status || "—"}<br>
-        С ценами в 2+ городах: ${p.found_routes} · ошибок: ${p.errors}
+        Цены пишутся всегда (и без профита перевозки) · 2+ города: ${p.found_routes} · ошибок: ${p.errors}
         ${errorDetailsHtml}
     `;
 }
