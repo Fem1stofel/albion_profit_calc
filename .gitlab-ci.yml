@@ -1,0 +1,55 @@
+# Albion Profit Calculator — GitLab CI
+# Образ: docker build -f Dockerfile.ci -t albion-profit-ci:local .
+
+stages:
+  - test
+
+variables:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONUNBUFFERED: "1"
+  APP_PORT: "8000"
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  DB_NAME: albion_profit
+  DB_USER: postgres
+  DB_PASSWORD: ci_password
+  DB_SCHEMA: albion
+  POSTGRES_DB: albion_profit
+  POSTGRES_USER: postgres
+  POSTGRES_PASSWORD: ci_password
+
+default:
+  image: albion-profit-ci:local
+  interruptible: true
+
+test:
+  stage: test
+  services:
+    - name: postgres:16-alpine
+      alias: postgres
+  before_script:
+    - |
+      echo "Waiting for PostgreSQL..."
+      for i in $(seq 1 60); do
+        if pg_isready -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER"; then
+          echo "PostgreSQL is ready"
+          break
+        fi
+        if [ "$i" -eq 60 ]; then
+          echo "PostgreSQL did not become ready in time"
+          exit 1
+        fi
+        sleep 2
+      done
+    - python init_db.py
+  script:
+    - pytest test_main.py -v --junitxml=report.xml
+    - python -c "from main import app; print('[OK] FastAPI app successfully initialized')"
+  artifacts:
+    when: always
+    reports:
+      junit: report.xml
+    expire_in: 1 week
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH

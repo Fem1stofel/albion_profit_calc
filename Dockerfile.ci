@@ -1,0 +1,18 @@
+# Локальный образ для GitLab CI (зависимости внутри).
+# Сборка: docker build -f Dockerfile.ci -t albion-profit-ci:local .
+FROM python:3.12-slim
+
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends postgresql-client \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY requirements.txt .
+
+# pypi.org часто недоступен — ставим через зеркало
+RUN pip install --no-cache-dir \
+    -i https://pypi.tuna.tsinghua.edu.cn/simple \
+    --trusted-host pypi.tuna.tsinghua.edu.cn \
+    -r requirements.txt
+
+ENV PYTHONUNBUFFERED=1
